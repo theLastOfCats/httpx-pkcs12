@@ -1,3 +1,4 @@
+import ipaddress
 import os
 import sys
 import tempfile
@@ -24,7 +25,7 @@ from httpx_pkcs12 import (
 )
 
 
-def generate_test_certificate(days_valid: int = 30):
+def generate_test_certificate(days_valid: int = 30, days_until_valid: int = 0):
     """Generate a test certificate and private key for testing."""
     # Generate private key
     private_key = rsa.generate_private_key(
@@ -48,8 +49,8 @@ def generate_test_certificate(days_valid: int = 30):
         not_valid_before = now + timedelta(days=days_valid*2)  # Even earlier in the past
         not_valid_after = now + timedelta(days=days_valid)     # In the past
     else:
-        not_valid_before = now
-        not_valid_after = now + timedelta(days=days_valid)
+        not_valid_before = now + timedelta(days=days_until_valid)
+        not_valid_after = not_valid_before + timedelta(days=days_valid)
     
     cert = x509.CertificateBuilder().subject_name(
         subject
@@ -67,6 +68,9 @@ def generate_test_certificate(days_valid: int = 30):
         x509.SubjectAlternativeName([
             x509.DNSName("test.example.com"),
             x509.DNSName("www.test.example.com"),
+            x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+            x509.RFC822Name("admin@test.example.com"),
+            x509.UniformResourceIdentifier("https://test.example.com/"),
         ]),
         critical=False,
     ).sign(private_key, hashes.SHA256())
@@ -141,6 +145,48 @@ def test_expired_certificate():
     assert context is not None
 
 
+def test_not_yet_valid_certificate():
+    """Certificates before their validity window are rejected when validate=True."""
+    p12_bytes, _, _ = generate_test_certificate(days_until_valid=1)
+
+    with pytest.raises(CertificateError, match="not valid before"):
+        create_ssl_context(p12_bytes, password="password", validate=True)
+
+    # Should not raise when validate=False
+    context = create_ssl_context(p12_bytes, password="password", validate=False)
+    assert context is not None
+
+
+def test_missing_private_key():
+    """A cert-only PKCS12 has no client key to build a context from."""
+    _, _, cert = generate_test_certificate()
+    p12_bytes = serialize_key_and_certificates(
+        name=b"cert-only",
+        key=None,
+        cert=cert,
+        cas=None,
+        encryption_algorithm=serialization.BestAvailableEncryption(b"password"),
+    )
+
+    with pytest.raises(CertificateError, match="no private key"):
+        create_ssl_context(p12_bytes, password="password")
+
+
+def test_missing_certificate():
+    """A key-only PKCS12 has no certificate to build a context from."""
+    _, private_key, _ = generate_test_certificate()
+    p12_bytes = serialize_key_and_certificates(
+        name=b"key-only",
+        key=private_key,
+        cert=None,
+        cas=None,
+        encryption_algorithm=serialization.BestAvailableEncryption(b"password"),
+    )
+
+    with pytest.raises(CertificateError, match="no certificate"):
+        create_ssl_context(p12_bytes, password="password")
+
+
 def test_get_certificate_info():
     """Test extracting certificate information."""
     p12_bytes, _, cert = generate_test_certificate()
@@ -154,9 +200,12 @@ def test_get_certificate_info():
     assert not_before == cert.not_valid_before_utc
     assert not_after == cert.not_valid_after_utc
     assert common_name == "test.example.com"
-    assert len(alt_names) == 2
+    assert len(alt_names) == 5
     assert "DNS:test.example.com" in alt_names
     assert "DNS:www.test.example.com" in alt_names
+    assert "IP:127.0.0.1" in alt_names
+    assert "Email:admin@test.example.com" in alt_names
+    assert "URI:https://test.example.com/" in alt_names
 
 
 def test_password_handling():
@@ -175,10 +224,34 @@ def test_password_handling():
 
 
 def test_cleanup_temp_files():
-    """Test that temporary files are cleaned up."""
-    p12_bytes, _, _ = generate_test_certificate()
-    
-    # Mock the unlink function to check if it's called
-    with mock.patch('os.unlink') as mock_unlink:
+    """Temp PEM with the unencrypted key is deleted on success and on failure."""
+    p12_bytes, private_key, cert = generate_test_certificate()
+    _, _, expired_cert = generate_test_certificate(days_valid=-1)
+    failing_bytes = serialize_key_and_certificates(
+        name=b"bad-chain",
+        key=private_key,
+        cert=cert,
+        cas=[expired_cert],
+        encryption_algorithm=serialization.BestAvailableEncryption(b"password"),
+    )
+
+    created: list[str] = []
+    real_named_temporary_file = tempfile.NamedTemporaryFile
+
+    def spy_named_temporary_file(*args, **kwargs):
+        temp_file = real_named_temporary_file(*args, **kwargs)
+        created.append(temp_file.name)
+        return temp_file
+
+    with mock.patch(
+        "tempfile.NamedTemporaryFile", side_effect=spy_named_temporary_file
+    ):
         create_ssl_context(p12_bytes, password="password")
-        assert mock_unlink.called
+        assert created and not os.path.exists(created[0])
+
+        created.clear()
+        # Expired additional certificate fails validation inside the write
+        # loop, after the temp file was created.
+        with pytest.raises(CertificateError):
+            create_ssl_context(failing_bytes, password="password")
+        assert created and not os.path.exists(created[0])

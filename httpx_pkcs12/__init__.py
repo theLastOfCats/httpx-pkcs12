@@ -8,7 +8,6 @@ with HTTPX HTTP client.
 import contextlib
 from datetime import datetime, timezone
 import os
-import ssl
 import tempfile
 from pathlib import Path
 from ssl import PROTOCOL_TLS_CLIENT, SSLContext
@@ -31,18 +30,23 @@ class CertificateError(Exception):
 
 def _validate_certificate(cert: x509.Certificate | None) -> None:
     """
-    Validate that a certificate exists and is not expired.
+    Validate that a certificate exists and is within its validity window.
     
     Args:
         cert: The certificate to validate
         
     Raises:
-        CertificateError: If certificate is None or expired
+        CertificateError: If certificate is None, not yet valid, or expired
     """
     if not cert:
         raise CertificateError("Invalid or missing certificate")
 
-    if cert.not_valid_after_utc < datetime.now(timezone.utc):
+    now = datetime.now(timezone.utc)
+    if cert.not_valid_before_utc > now:
+        raise CertificateError(
+            f"Certificate not valid before {cert.not_valid_before_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        )
+    if cert.not_valid_after_utc < now:
         raise CertificateError(
             f"Certificate expired on {cert.not_valid_after_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}"
         )
@@ -65,7 +69,7 @@ def create_ssl_context(
         SSLContext: The SSLContext object configured with the certificate
         
     Raises:
-        CertificateError: If certificate validation fails
+        CertificateError: If validation fails or the PKCS12 data lacks a private key/certificate
         ValueError: If input data is invalid
         IOError: If file operations fail
     """
@@ -86,52 +90,60 @@ def create_ssl_context(
         pkcs12_data, password_bytes
     )
     
-    if validate and cert:
+    # A client-auth context needs both halves; fail here with a clear error
+    # instead of an obscure SSL error at load/handshake time.
+    if private_key is None:
+        raise CertificateError("PKCS12 data contains no private key")
+    if cert is None:
+        raise CertificateError("PKCS12 data contains no certificate")
+
+    if validate:
         _validate_certificate(cert)
     
     # Create and configure SSL context
     ssl_context = SSLContext(PROTOCOL_TLS_CLIENT)
     
-    # Create temporary certificate file
-    with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-        try:
-            # Write private key
-            if private_key:
-                private_bytes = private_key.private_bytes(
-                    Encoding.PEM,
-                    PrivateFormat.PKCS8,
-                    serialization.NoEncryption(),
-                )
-                temp_file.write(private_bytes)
-            
-            # Write certificate
-            if cert:
-                public_bytes = cert.public_bytes(Encoding.PEM)
-                temp_file.write(public_bytes)
-            
-            # Write CA certificates if available
-            if ca_certs:
-                for ca_cert in ca_certs:
-                    if validate and ca_cert:
-                        _validate_certificate(ca_cert)
-                    if ca_cert:
-                        ca_public_bytes = ca_cert.public_bytes(Encoding.PEM)
-                        temp_file.write(ca_public_bytes)
-            
-            temp_file.flush()
+    # SSLContext.load_cert_chain only accepts file paths, so the key+chain PEM
+    # goes through a short-lived temp file (0600 via tempfile.mkstemp).
+    # Residual risk: the key is unencrypted on disk for this brief window;
+    # a crash/power loss in between can leave the file behind.
+    temp_file_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False) as temp_file:
             temp_file_path = temp_file.name
-            
-            # Load the certificate chain into the SSL context
-            ssl_context.load_cert_chain(temp_file_path, password=password_bytes)
-            
-        finally:
-            # Clean up temporary file
+
+            # Write private key (unencrypted PEM; see residual-risk note above)
+            private_bytes = private_key.private_bytes(
+                Encoding.PEM,
+                PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            temp_file.write(private_bytes)
+
+            # Write certificate
+            temp_file.write(cert.public_bytes(Encoding.PEM))
+
+            # Write CA certificates if available
+            for ca_cert in ca_certs or []:
+                if validate:
+                    _validate_certificate(ca_cert)
+                temp_file.write(ca_cert.public_bytes(Encoding.PEM))
+
+            temp_file.flush()
+
+            # Load the certificate chain into the SSL context. No password:
+            # the PEM written above is unencrypted.
+            ssl_context.load_cert_chain(temp_file_path)
+    finally:
+        # Unlink only after the `with` block has closed the file: deleting an
+        # open file fails on Windows (and the suppressed OSError would leak
+        # the unencrypted key file).
+        if temp_file_path is not None:
             with contextlib.suppress(OSError):
-                os.unlink(temp_file.name)
+                os.unlink(temp_file_path)
     
-    # Set SSL context options for better security
-    ssl_context.check_hostname = True
-    ssl_context.verify_mode = ssl.CERT_REQUIRED  # Use ssl.CERT_REQUIRED instead of VERIFY_PEER
+    # PROTOCOL_TLS_CLIENT already defaults to check_hostname=True and
+    # verify_mode=CERT_REQUIRED; nothing further to configure here.
     
     return ssl_context
 
@@ -198,28 +210,34 @@ def get_certificate_info(
     # Get common name from subject
     common_name: str | None = None
     for attribute in cert.subject:
-        if attribute.oid == x509.NameOID.COMMON_NAME:
-            value = attribute.value
-            if isinstance(value, str):
-                common_name = value
+        if attribute.oid == x509.NameOID.COMMON_NAME and isinstance(
+            attribute.value, str
+        ):
+            common_name = attribute.value
             break
     
-    # Get subject alternative names if extension exists
+    # Get subject alternative names if extension exists. A malformed or
+    # duplicated SAN extension raises instead of being silently swallowed
+    # into a partial result.
     san_list: list[str] = []
     try:
-        # Fix the ExtensionOID issue
-        for ext in cert.extensions:
-            if ext.oid.dotted_string == "2.5.29.17":  # SubjectAltName OID
-                san_value = cast("x509.SubjectAlternativeName", ext.value)
-                for name in san_value:
-                    if isinstance(name, x509.DNSName):
-                        san_list.append(f"DNS:{name.value}")
-                    elif isinstance(name, x509.IPAddress):
-                        san_list.append(f"IP:{name.value}")
-                    elif isinstance(name, x509.RFC822Name):
-                        san_list.append(f"Email:{name.value}")
-    except Exception:
-        # Catch any extension parsing errors
-        pass
+        san_value = cast(
+            x509.SubjectAlternativeName,
+            cert.extensions.get_extension_for_oid(
+                x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME
+            ).value,
+        )
+    except x509.ExtensionNotFound:
+        san_value = None
+    if san_value is not None:
+        for name in san_value:
+            if isinstance(name, x509.DNSName):
+                san_list.append(f"DNS:{name.value}")
+            elif isinstance(name, x509.IPAddress):
+                san_list.append(f"IP:{name.value}")
+            elif isinstance(name, x509.RFC822Name):
+                san_list.append(f"Email:{name.value}")
+            elif isinstance(name, x509.UniformResourceIdentifier):
+                san_list.append(f"URI:{name.value}")
     
     return not_valid_before, not_valid_after, common_name, san_list
