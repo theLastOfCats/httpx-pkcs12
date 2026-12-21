@@ -1,40 +1,40 @@
 name: Dependabot auto-merge
 
 on:
-  workflow_run:
-    workflows: [Test, Lint]
-    types: [completed]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
 
-concurrency:
-  group: dependabot-merge-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: false
-
 jobs:
-  merge:
-    if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+  automerge:
+    name: Approve and enable auto-merge for patch & minor updates
     runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     permissions:
       contents: write
       pull-requests: write
     steps:
-      # workflow_run checks out the trusted default branch, never PR code/artifacts.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # pull_request_target runs in the base-repo context with a write token:
+      # never check out, build, or execute PR code here. Only read Dependabot
+      # metadata and approve / queue native auto-merge for the PR head. The
+      # queued merge lands only after the required checks pass on that head,
+      # and this workflow requires a targeted Actions event policy allowing
+      # pull_request_target for this workflow only.
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
-          ref: main
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          python-version: "3.14"
-      - name: Install locked dependencies from the default branch
-        run: uv sync --frozen --extra dev
-      - name: Merge an eligible exact head after all required checks pass
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Approve and enable auto-merge for patch/minor updates
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: uv run python .github/scripts/dependabot_automerge.py
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr review --approve "$PR_URL"
+          gh pr merge --auto --squash "$PR_URL"
