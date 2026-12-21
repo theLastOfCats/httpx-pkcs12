@@ -62,7 +62,7 @@ from httpx_pkcs12 import create_ssl_context, get_certificate_info
 with open('path/to/cert.p12', 'rb') as f:
     cert_data = f.read()
 
-# Create context without validation (for expired certs)
+# Create context without validation (for expired / not-yet-valid certs)
 context = create_ssl_context(
     cert_data,
     password='your-password',
@@ -89,7 +89,7 @@ Creates an SSL context from PKCS12 data.
 
 - **pkcs12_data**: The PKCS12 certificate data as bytes or a path to the file
 - **password**: Password to decrypt the PKCS12 data (string or bytes)
-- **validate**: Whether to validate certificate expiration
+- **validate**: Whether to validate the certificate validity window (not-yet-valid and expired certificates are rejected)
 - **Returns**: An SSLContext object configured with the certificate
 
 ### `load_pkcs12_from_file(certificate_path, password=None, validate=True)`
@@ -98,7 +98,7 @@ Convenience function to create an SSL context from a PKCS12 certificate file.
 
 - **certificate_path**: Path to the PKCS12 certificate file
 - **password**: Password to decrypt the PKCS12 data
-- **validate**: Whether to validate certificate expiration
+- **validate**: Whether to validate the certificate validity window (not-yet-valid and expired certificates are rejected)
 - **Returns**: An SSLContext object configured with the certificate
 
 ### `get_certificate_info(pkcs12_data, password=None)`
