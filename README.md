@@ -127,26 +127,19 @@ uv run mypy httpx_pkcs12
 uv build
 ```
 
-Use Conventional Commits: `fix:` releases a patch, `feat:` a minor, and
-`feat!:` or a `BREAKING CHANGE:` footer a major version. Routine development-tool
-and GitHub Actions updates use `chore(deps):` and do not cause releases.
+Use Conventional Commits: `fix:` for a patch release, `feat:` for a minor, and
+`feat!:` or a `BREAKING CHANGE:` footer for a major version. To release, bump
+`__version__` in `httpx_pkcs12/__init__.py`, add the entry to `CHANGELOG.md`,
+and tag the commit `vX.Y.Z`. Pushing the tag runs `publish.yml`: it builds
+that exact tag, publishes through PyPI trusted publishing, creates the GitHub
+release, and attaches signed distributions to it. If publishing fails after
+tagging, rerun the failed jobs in that run (or re-dispatch the workflow with
+the tag); pushing another commit does not republish.
 
-Release Please maintains a release PR with `CHANGELOG.md`, the version in
-`httpx_pkcs12/__init__.py`, and `.release-please-manifest.json`. GitHub requires
-approval before running CI on PRs created with `GITHUB_TOKEN`: use **Approve
-workflows to run** on the PR (or `gh api repos/OWNER/REPO/actions/runs/RUN_ID/approve --method POST`).
-Wait for required CI, then manually merge the release PR. The same
-`publish.yml` run creates the tag, builds that
-exact tag, publishes through PyPI trusted publishing, and attaches signed
-distributions to the GitHub release. If publishing fails after tag creation,
-rerun the failed jobs in that run; pushing another commit is not a retry.
-
-Dependabot groups routine patch/minor updates monthly. Development dependencies
-and GitHub Actions may merge automatically only after all required CI passes.
-Runtime dependencies (including transitive lock changes), major updates, and
-unrecognized metadata require manual handling. The privileged merge workflow
-uses only default-branch code, verifies the bot's signed commit, and merges
-the exact checked head without leaving a pending auto-merge request.
+Dependabot groups routine updates monthly. Patch/minor Dependabot updates may
+merge automatically (native auto-merge queued by
+`.github/workflows/dependabot-automerge.yml`) only after all required CI passes
+on the PR head. Major updates and manually edited PRs require manual handling.
 
 ## License
 
