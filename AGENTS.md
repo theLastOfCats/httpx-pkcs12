@@ -16,8 +16,7 @@
 
 - `httpx_pkcs12/`: library implementation and package version.
 - `tests/`: generated-certificate tests; no checked-in certificate fixtures.
-- `.github/workflows/`: tests, lint/type checks, and package publishing.
-- `.github/scripts/`: trusted default-branch Dependabot merge policy; never execute PR code in its privileged workflow.
+- `.github/workflows/`: tests, lint/type checks, package publishing, and Dependabot auto-merge (`pull_request_target`; approves patch/minor updates and enables native auto-merge, never checks out or runs PR code).
 
 ## Development Commands
 
@@ -47,7 +46,7 @@ uv build
 - `pyproject.toml`: dependencies, optional `dev` extra, Hatchling build backend, Ruff/mypy settings, and dynamic version source.
 - `httpx_pkcs12/__init__.py`: public entry points, TLS behavior, and `__version__` used by packaging.
 - `uv.lock` and `.python-version`: dependency lock and local Python selection.
-- `tests/test_httpx_pkcs12.py`: generated-certificate tests; `tests/test_dependabot_automerge.py`: fail-closed metadata and transitive runtime-dependency safety boundaries.
+- `tests/test_httpx_pkcs12.py`: generated-certificate tests.
 - `README.md`: installation, HTTPX integration, API reference, and error handling.
 - `.github/workflows/{test,lint,publish}.yml`: CI and release commands.
 - `.github/dependabot.yml`: monthly grouped version updates for Python dependencies and GitHub Actions, with one open version-update PR per ecosystem. Do not reintroduce an outdated-action PR gate.
@@ -63,6 +62,6 @@ Tests use pytest, plain `test_*` functions, `pytest.raises`, and a `temp_cert_fi
 
 Current coverage includes byte/path inputs, the file helper, expiration validation on/off, metadata, password forms, and an unlink-call assertion. It does not prove a real HTTP/TLS handshake, malformed/wrong-password handling, additional chains, or cleanup on failure. For relevant changes, assert observable behavior and failure paths rather than only context existence. CI generates `coverage.xml` for Codecov; no minimum coverage threshold is configured.
 
-Routine Dependabot patch/minor version updates are grouped monthly; security updates are not governed by that schedule. Development tools and GitHub Actions can merge after the `lint` and `test (3.13)`/`test (3.14)`/`test (3.15)` checks pass; runtime, transitive-runtime, major, unknown, and manually edited updates remain manual. Main branch protection must enforce those checks, including for administrators. The merge script deliberately does not queue GitHub auto-merge: every decision is bound to one signed, checked head SHA.
+Routine Dependabot patch/minor version updates are grouped monthly; security updates are not governed by that schedule. Dependabot patch/minor updates are approved and queued for native auto-merge by `.github/workflows/dependabot-automerge.yml`, so they land only after the `lint` and `test (3.13)`/`test (3.14)`/`test (3.15)` checks pass on the PR head; major and manually edited updates remain manual. Main branch protection must enforce those checks, including for administrators. The auto-merge workflow runs on `pull_request_target` and requires a targeted Actions event policy allowing only `pull_request_target` for that workflow (`repos/{owner}/{repo}/actions/policies`); it never checks out or executes PR code.
 
 Use Conventional Commits: `fix:` for patch, `feat:` for minor, `!`/`BREAKING CHANGE:` for major, `chore(deps):` for non-release tool updates. Keep PyPI publishing in `publish.yml` for its trusted-publisher identity; release creation and publication run in that same workflow, without relying on token-created tag events. Token-created release PRs need maintainer approval of their Test/Lint runs, then a manual merge. Find approval-blocked runs via `gh api 'repos/OWNER/REPO/actions/runs?event=pull_request&head_sha=SHA'` and approve each `action_required` run through `POST /repos/OWNER/REPO/actions/runs/RUN_ID/approve`; separately dispatched checks do not satisfy this PR gate. Rerun failed publishing jobs rather than expecting a new main push to republish an existing tag.

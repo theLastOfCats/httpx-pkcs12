@@ -32,7 +32,6 @@ dev = [
     "ruff>=0.3.0",
     "mypy>=1.8.0",
     "httpx>=0.24.0",  # For testing integration
-    "pyyaml>=6.0.3,<7",  # Parse verified Dependabot update metadata
 ]
 
 [build-system]
